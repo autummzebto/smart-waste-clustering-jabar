@@ -6,6 +6,9 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import joblib
 import os
+import folium
+from folium.plugins import MarkerCluster
+from streamlit_folium import st_folium
 
 # ─── Page Config ──────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -176,12 +179,38 @@ footer {visibility: hidden;}
 </style>
 """, unsafe_allow_html=True)
 
+# ─── Koordinat dari data_kab.csv (otomatis, akurat, tidak perlu tulis manual) ─
+# File data_kab.csv berisi koordinat resmi seluruh kab/kota Indonesia
+# Difilter hanya Jawa Barat (province_id = 32) lalu dijadikan dict untuk lookup
+
 # ─── Load Data ────────────────────────────────────────────────────────────────
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 @st.cache_data
 def load_data():
-    return pd.read_csv(os.path.join(BASE_DIR, "hasil_clustering.csv"))
+    # Load hasil clustering
+    df = pd.read_csv(os.path.join(BASE_DIR, "hasil_clustering.csv"))
+
+    # Load koordinat dari data_kab.csv — filter Jawa Barat (province_id=32)
+    df_kab = pd.read_csv(os.path.join(BASE_DIR, "data_kab.csv"))
+    df_coord = (
+        df_kab[df_kab["province_id"] == 32][["name", "latitude", "longitude"]]
+        .copy()
+    )
+    # Samakan format nama agar bisa di-merge (uppercase & strip spasi)
+    df_coord["name"] = df_coord["name"].str.upper().str.strip()
+    df["nama_upper"] = df["nama_kabupaten_kota"].str.upper().str.strip()
+
+    # Merge koordinat ke data clustering
+    df = df.merge(
+        df_coord.rename(columns={"name": "nama_upper"}),
+        on="nama_upper",
+        how="left",
+    ).drop(columns=["nama_upper"])
+
+    # Rename agar konsisten dengan kode peta
+    df = df.rename(columns={"latitude": "lat", "longitude": "lon"})
+    return df
 
 @st.cache_resource
 def load_model():
@@ -197,11 +226,16 @@ scaler = load_scaler()
 
 # ─── Color palette ────────────────────────────────────────────────────────────
 STATUS_COLORS = {
-    "Kritis": "#ef4444",
-    "Waspada": "#f59e0b",
+    "Kritis":     "#ef4444",
+    "Waspada":    "#f59e0b",
     "Terkendali": "#22c55e",
 }
-CLUSTER_COLORS = ["#22c55e", "#ef4444", "#f59e0b"]  # 0=Terkendali, 1=Kritis, 2=Waspada
+# Warna untuk marker folium (hex tanpa #)
+STATUS_FOLIUM_COLORS = {
+    "Kritis":     "red",
+    "Waspada":    "orange",
+    "Terkendali": "green",
+}
 
 PLOTLY_LAYOUT = dict(
     paper_bgcolor="rgba(0,0,0,0)",
@@ -291,9 +325,9 @@ st.markdown("<div style='height: 12px'></div>", unsafe_allow_html=True)
 k1, k2, k3, k4 = st.columns(4)
 
 total_wilayah = len(df_filtered)
-total_kritis = (df_filtered["status"] == "Kritis").sum()
-total_waspada = (df_filtered["status"] == "Waspada").sum()
-avg_sampah = df_filtered["mean_sampah"].mean()
+total_kritis   = (df_filtered["status"] == "Kritis").sum()
+total_waspada  = (df_filtered["status"] == "Waspada").sum()
+avg_sampah     = df_filtered["mean_sampah"].mean()
 
 with k1:
     st.markdown(
@@ -346,8 +380,8 @@ with k4:
 st.markdown("<div style='height: 24px'></div>", unsafe_allow_html=True)
 
 # ─── Tab layout ───────────────────────────────────────────────────────────────
-tab_overview, tab_analysis, tab_detail, tab_predict = st.tabs(
-    ["📊 Overview", "📈 Analisis", "🔍 Detail Wilayah", "🤖 Prediksi Cluster"]
+tab_overview, tab_map, tab_analysis, tab_detail, tab_predict = st.tabs(
+    ["📊 Overview", "🗺️ Peta Wilayah", "📈 Analisis", "🔍 Detail Wilayah", "🤖 Prediksi Cluster"]
 )
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -356,7 +390,6 @@ tab_overview, tab_analysis, tab_detail, tab_predict = st.tabs(
 with tab_overview:
     col_left, col_right = st.columns([1.2, 1])
 
-    # ── Donut chart: distribusi status ──
     with col_left:
         st.markdown(
             "<div class='section-header'>🍩 Distribusi Status Wilayah</div>",
@@ -392,9 +425,8 @@ with tab_overview:
                 )
             ],
         )
-        st.plotly_chart(fig_donut, width="stretch")
+        st.plotly_chart(fig_donut, use_container_width=True)
 
-    # ── Horizontal bar chart ──
     with col_right:
         st.markdown(
             "<div class='section-header'>📊 Ranking Rata-rata Sampah</div>",
@@ -417,13 +449,9 @@ with tab_overview:
             xaxis=dict(gridcolor="rgba(255,255,255,0.04)"),
             legend=dict(**DEFAULT_LEGEND, orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
         )
-        fig_bar.update_traces(
-            marker_line_width=0,
-            opacity=0.9,
-        )
-        st.plotly_chart(fig_bar, width="stretch")
+        fig_bar.update_traces(marker_line_width=0, opacity=0.9)
+        st.plotly_chart(fig_bar, use_container_width=True)
 
-    # ── Full Data Table ──
     st.markdown(
         "<div class='section-header'>📋 Tabel Data Clustering</div>",
         unsafe_allow_html=True,
@@ -433,12 +461,8 @@ with tab_overview:
         ["nama_kabupaten_kota", "status", "mean_sampah", "max_sampah", "std_sampah", "growth_rate"]
     ].copy()
     df_display.columns = [
-        "Kabupaten/Kota",
-        "Status",
-        "Rata-rata Sampah",
-        "Maksimum Sampah",
-        "Std Deviasi",
-        "Growth Rate (%)",
+        "Kabupaten/Kota", "Status", "Rata-rata Sampah",
+        "Maksimum Sampah", "Std Deviasi", "Growth Rate (%)",
     ]
     df_display = df_display.sort_values("Rata-rata Sampah", ascending=False).reset_index(drop=True)
 
@@ -446,29 +470,211 @@ with tab_overview:
         df_display.style.format(
             {
                 "Rata-rata Sampah": "{:,.2f}",
-                "Maksimum Sampah": "{:,.2f}",
-                "Std Deviasi": "{:,.2f}",
-                "Growth Rate (%)": "{:.2f}",
+                "Maksimum Sampah":  "{:,.2f}",
+                "Std Deviasi":      "{:,.2f}",
+                "Growth Rate (%)":  "{:.2f}",
             }
         ).map(
             lambda v: (
-                "color: #ef4444"
-                if v == "Kritis"
+                "color: #ef4444" if v == "Kritis"
                 else ("color: #f59e0b" if v == "Waspada" else "color: #22c55e")
             ),
             subset=["Status"],
         ),
-        width="stretch",
+        use_container_width=True,
         height=460,
     )
 
 # ══════════════════════════════════════════════════════════════════════════════
-# TAB 2 — ANALISIS
+# TAB 2 — PETA WILAYAH (BARU)
+# ══════════════════════════════════════════════════════════════════════════════
+with tab_map:
+    st.markdown(
+        "<div class='section-header'>🗺️ Sebaran Cluster Wilayah Jawa Barat</div>",
+        unsafe_allow_html=True,
+    )
+
+    # Pilihan layer peta
+    col_ctrl1, col_ctrl2 = st.columns([1, 2])
+    with col_ctrl1:
+        tile_choice = st.selectbox(
+            "🗂️ Tampilan Peta",
+            options=["OpenStreetMap", "CartoDB Dark", "CartoDB Positron", "Satellite"],
+            index=1,
+        )
+    with col_ctrl2:
+        status_map_filter = st.multiselect(
+            "🎯 Filter Status pada Peta",
+            options=["Kritis", "Waspada", "Terkendali"],
+            default=["Kritis", "Waspada", "Terkendali"],
+        )
+
+    # Map tile URLs
+    tile_map = {
+        "OpenStreetMap":    "OpenStreetMap",
+        "CartoDB Dark":     "CartoDB dark_matter",
+        "CartoDB Positron": "CartoDB positron",
+        "Satellite":        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    }
+    tile_attr = {
+        "OpenStreetMap":    None,
+        "CartoDB Dark":     None,
+        "CartoDB Positron": None,
+        "Satellite":        "Tiles &copy; Esri &mdash; Source: Esri, i-cubed, USDA, USGS, AEX, GeoEye, Getmapping, Aerogrid, IGN, IGP, UPR-EGP, and the GIS User Community",
+    }
+
+    # Buat peta Folium
+    m = folium.Map(
+        location=[-7.0, 107.6],
+        zoom_start=8,
+        tiles=tile_map[tile_choice],
+        attr=tile_attr[tile_choice],
+    )
+
+    # Data untuk peta (gabungkan filter sidebar + filter peta)
+    df_map = df_filtered[df_filtered["status"].isin(status_map_filter)].dropna(subset=["lat", "lon"])
+
+    # Ukuran radius proporsional dengan mean_sampah
+    max_mean = df["mean_sampah"].max()
+    min_mean = df["mean_sampah"].min()
+
+    for _, row in df_map.iterrows():
+        # Normalisasi radius: 8–28px
+        radius = 8 + 20 * (row["mean_sampah"] - min_mean) / (max_mean - min_mean + 1e-9)
+
+        # Warna berdasarkan status
+        color = STATUS_COLORS[row["status"]]
+
+        # Popup HTML detail
+        popup_html = f"""
+        <div style="font-family: Arial, sans-serif; min-width: 200px; padding: 4px;">
+            <h4 style="margin: 0 0 8px 0; color: #1a1a2e; font-size: 14px;">
+                {row['nama_kabupaten_kota']}
+            </h4>
+            <table style="width:100%; font-size:12px; border-collapse:collapse;">
+                <tr>
+                    <td style="padding:3px 0; color:#555;">Status</td>
+                    <td style="padding:3px 0; font-weight:bold;
+                        color: {'#dc2626' if row['status']=='Kritis' else '#d97706' if row['status']=='Waspada' else '#16a34a'};">
+                        {row['status']}
+                    </td>
+                </tr>
+                <tr>
+                    <td style="padding:3px 0; color:#555;">Rata-rata</td>
+                    <td style="padding:3px 0; font-weight:600;">{row['mean_sampah']:,.2f} ton/hari</td>
+                </tr>
+                <tr>
+                    <td style="padding:3px 0; color:#555;">Maksimum</td>
+                    <td style="padding:3px 0; font-weight:600;">{row['max_sampah']:,.2f} ton/hari</td>
+                </tr>
+                <tr>
+                    <td style="padding:3px 0; color:#555;">Std Deviasi</td>
+                    <td style="padding:3px 0; font-weight:600;">{row['std_sampah']:,.2f}</td>
+                </tr>
+                <tr>
+                    <td style="padding:3px 0; color:#555;">Growth Rate</td>
+                    <td style="padding:3px 0; font-weight:600;">{row['growth_rate']:.2f}%</td>
+                </tr>
+                <tr>
+                    <td style="padding:3px 0; color:#555;">Cluster</td>
+                    <td style="padding:3px 0; font-weight:600;">{int(row['cluster'])}</td>
+                </tr>
+            </table>
+        </div>
+        """
+
+        folium.CircleMarker(
+            location=[row["lat"], row["lon"]],
+            radius=radius,
+            color=color,
+            fill=True,
+            fill_color=color,
+            fill_opacity=0.75,
+            weight=2,
+            popup=folium.Popup(popup_html, max_width=250),
+            tooltip=folium.Tooltip(
+                f"<b>{row['nama_kabupaten_kota']}</b><br>"
+                f"Status: <b>{row['status']}</b><br>"
+                f"Rata-rata: <b>{row['mean_sampah']:,.0f} ton</b>",
+                sticky=True,
+            ),
+        ).add_to(m)
+
+    # Tambah legenda
+    legend_html = """
+    <div style="
+        position: fixed; bottom: 30px; left: 30px; z-index: 9999;
+        background: rgba(255,255,255,0.95); border-radius: 10px;
+        padding: 12px 16px; font-family: Arial, sans-serif;
+        box-shadow: 0 2px 12px rgba(0,0,0,0.15);
+        border: 1px solid #e2e8f0;
+    ">
+        <div style="font-weight:700; margin-bottom:8px; font-size:13px; color:#1a1a2e;">
+            🗺️ Legenda Cluster
+        </div>
+        <div style="display:flex; align-items:center; gap:8px; margin-bottom:5px;">
+            <div style="width:14px;height:14px;border-radius:50%;background:#ef4444;"></div>
+            <span style="font-size:12px; color:#333;">Kritis</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px; margin-bottom:5px;">
+            <div style="width:14px;height:14px;border-radius:50%;background:#f59e0b;"></div>
+            <span style="font-size:12px; color:#333;">Waspada</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px;">
+            <div style="width:14px;height:14px;border-radius:50%;background:#22c55e;"></div>
+            <span style="font-size:12px; color:#333;">Terkendali</span>
+        </div>
+        <div style="margin-top:8px; font-size:10px; color:#94a3b8;">
+            * Ukuran lingkaran ∝ volume sampah
+        </div>
+    </div>
+    """
+    m.get_root().html.add_child(folium.Element(legend_html))
+
+    # Render peta di Streamlit
+    st_folium(m, width="100%", height=520, returned_objects=[])
+
+    # Ringkasan bawah peta
+    st.markdown("<div style='height:12px'></div>", unsafe_allow_html=True)
+    st.markdown(
+        "<div class='section-header'>📊 Ringkasan per Cluster</div>",
+        unsafe_allow_html=True,
+    )
+    col_k, col_w, col_t = st.columns(3)
+    for col, status, emoji, color in [
+        (col_k, "Kritis",     "🔴", "#ef4444"),
+        (col_w, "Waspada",    "🟡", "#f59e0b"),
+        (col_t, "Terkendali", "🟢", "#22c55e"),
+    ]:
+        subset = df[df["status"] == status]
+        with col:
+            wilayah_list = "<br>".join(
+                f"• {n}" for n in sorted(subset["nama_kabupaten_kota"].tolist())
+            )
+            st.markdown(
+                f"""
+                <div class='glass-card'>
+                    <div style='font-size:1.1rem; font-weight:700; color:{color}; margin-bottom:12px;'>
+                        {emoji} {status} ({len(subset)} wilayah)
+                    </div>
+                    <div style='font-size:0.82rem; color:#94a3b8; line-height:1.8;'>
+                        {wilayah_list}
+                    </div>
+                    <div style='margin-top:12px; padding-top:12px; border-top:1px solid rgba(255,255,255,0.06);
+                                font-size:0.82rem; color:#cbd5e1;'>
+                        Avg: <b>{subset['mean_sampah'].mean():,.1f} ton/hari</b>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB 3 — ANALISIS
 # ══════════════════════════════════════════════════════════════════════════════
 with tab_analysis:
     col_scatter, col_box = st.columns(2)
 
-    # ── Scatter plot ──
     with col_scatter:
         st.markdown(
             "<div class='section-header'>🔬 Scatter: Mean vs Max Sampah</div>",
@@ -484,8 +690,8 @@ with tab_analysis:
             color_discrete_map=STATUS_COLORS,
             labels={
                 "mean_sampah": "Rata-rata Sampah",
-                "max_sampah": "Maksimum Sampah",
-                "std_sampah": "Std Deviasi",
+                "max_sampah":  "Maksimum Sampah",
+                "std_sampah":  "Std Deviasi",
             },
         )
         fig_scatter.update_layout(
@@ -496,9 +702,8 @@ with tab_analysis:
             legend=dict(**DEFAULT_LEGEND, orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
         )
         fig_scatter.update_traces(marker=dict(line=dict(width=1, color="rgba(0,0,0,0.3)")))
-        st.plotly_chart(fig_scatter, width="stretch")
+        st.plotly_chart(fig_scatter, use_container_width=True)
 
-    # ── Box plot ──
     with col_box:
         st.markdown(
             "<div class='section-header'>📦 Distribusi Sampah per Status</div>",
@@ -521,9 +726,8 @@ with tab_analysis:
             yaxis=dict(gridcolor="rgba(255,255,255,0.04)"),
         )
         fig_box.update_traces(marker=dict(size=7, opacity=0.7))
-        st.plotly_chart(fig_box, width="stretch")
+        st.plotly_chart(fig_box, use_container_width=True)
 
-    # ── Correlation Heatmap ──
     st.markdown(
         "<div class='section-header'>🔥 Heatmap Korelasi Fitur</div>",
         unsafe_allow_html=True,
@@ -538,11 +742,8 @@ with tab_analysis:
             x=["Mean", "Max", "Std Dev", "Growth Rate"],
             y=["Mean", "Max", "Std Dev", "Growth Rate"],
             colorscale=[
-                [0, "#1e1b4b"],
-                [0.25, "#312e81"],
-                [0.5, "#4f46e5"],
-                [0.75, "#818cf8"],
-                [1, "#c7d2fe"],
+                [0, "#1e1b4b"], [0.25, "#312e81"],
+                [0.5, "#4f46e5"], [0.75, "#818cf8"], [1, "#c7d2fe"],
             ],
             text=np.round(corr.values, 2),
             texttemplate="%{text}",
@@ -550,14 +751,9 @@ with tab_analysis:
             hovertemplate="<b>%{x}</b> vs <b>%{y}</b><br>Korelasi: %{z:.3f}<extra></extra>",
         )
     )
-    fig_heatmap.update_layout(
-        **PLOTLY_LAYOUT,
-        height=400,
-        xaxis=dict(side="bottom"),
-    )
-    st.plotly_chart(fig_heatmap, width="stretch")
+    fig_heatmap.update_layout(**PLOTLY_LAYOUT, height=400, xaxis=dict(side="bottom"))
+    st.plotly_chart(fig_heatmap, use_container_width=True)
 
-    # ── Grouped bar: mean vs max per wilayah ──
     st.markdown(
         "<div class='section-header'>📊 Perbandingan Mean vs Max Sampah</div>",
         unsafe_allow_html=True,
@@ -592,10 +788,10 @@ with tab_analysis:
         yaxis=dict(gridcolor="rgba(255,255,255,0.04)", title="Volume Sampah (ton)"),
         legend=dict(**DEFAULT_LEGEND, orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
     )
-    st.plotly_chart(fig_compare, width="stretch")
+    st.plotly_chart(fig_compare, use_container_width=True)
 
 # ══════════════════════════════════════════════════════════════════════════════
-# TAB 3 — DETAIL WILAYAH
+# TAB 4 — DETAIL WILAYAH
 # ══════════════════════════════════════════════════════════════════════════════
 with tab_detail:
     st.markdown(
@@ -609,8 +805,8 @@ with tab_detail:
         index=0,
     )
 
-    detail = df_filtered[df_filtered["nama_kabupaten_kota"] == selected].iloc[0]
-    status = detail["status"]
+    detail     = df_filtered[df_filtered["nama_kabupaten_kota"] == selected].iloc[0]
+    status     = detail["status"]
     badge_class = f"status-{status.lower()}"
 
     col_info, col_radar = st.columns([1, 1.3])
@@ -648,8 +844,7 @@ with tab_detail:
             unsafe_allow_html=True,
         )
 
-        # ── Position relative to all ──
-        rank_mean = (df["mean_sampah"] <= detail["mean_sampah"]).sum()
+        rank_mean  = (df["mean_sampah"] <= detail["mean_sampah"]).sum()
         percentile = rank_mean / len(df) * 100
         st.markdown(
             f"""
@@ -674,15 +869,14 @@ with tab_detail:
             "<div class='section-header'>🕸️ Profil Radar</div>",
             unsafe_allow_html=True,
         )
-        # Normalize values for radar
-        features = ["mean_sampah", "max_sampah", "std_sampah"]
+        features_radar = ["mean_sampah", "max_sampah", "std_sampah"]
         feature_labels = ["Rata-rata", "Maksimum", "Std Deviasi"]
         values = []
-        for f in features:
+        for f in features_radar:
             vmin, vmax = df[f].min(), df[f].max()
             norm = (detail[f] - vmin) / (vmax - vmin) if vmax > vmin else 0
             values.append(norm)
-        values.append(values[0])  # close the polygon
+        values.append(values[0])
         labels = feature_labels + [feature_labels[0]]
 
         fig_radar = go.Figure()
@@ -703,8 +897,7 @@ with tab_detail:
             polar=dict(
                 bgcolor="rgba(0,0,0,0)",
                 radialaxis=dict(
-                    visible=True,
-                    range=[0, 1],
+                    visible=True, range=[0, 1],
                     gridcolor="rgba(255,255,255,0.06)",
                     tickfont=dict(size=9, color="#64748b"),
                 ),
@@ -715,9 +908,8 @@ with tab_detail:
             ),
             showlegend=False,
         )
-        st.plotly_chart(fig_radar, width="stretch")
+        st.plotly_chart(fig_radar, use_container_width=True)
 
-    # ── Comparison bar ──
     st.markdown(
         "<div class='section-header'>📊 Perbandingan dengan Seluruh Wilayah</div>",
         unsafe_allow_html=True,
@@ -741,10 +933,10 @@ with tab_detail:
         xaxis=dict(tickangle=-45, tickfont=dict(size=9), gridcolor="rgba(255,255,255,0.04)"),
         yaxis=dict(gridcolor="rgba(255,255,255,0.04)", title="Rata-rata Sampah"),
     )
-    st.plotly_chart(fig_hl, width="stretch")
+    st.plotly_chart(fig_hl, use_container_width=True)
 
 # ══════════════════════════════════════════════════════════════════════════════
-# TAB 4 — PREDIKSI CLUSTER
+# TAB 5 — PREDIKSI CLUSTER
 # ══════════════════════════════════════════════════════════════════════════════
 with tab_predict:
     st.markdown(
@@ -765,33 +957,37 @@ with tab_predict:
         pc1, pc2 = st.columns(2)
         with pc1:
             inp_mean = st.number_input(
-                "Rata-rata Sampah (ton)",
+                "Rata-rata Sampah (ton/hari)",
                 min_value=0.0,
-                value=100000.0,
-                step=1000.0,
+                max_value=5000.0,
+                value=500.0,
+                step=10.0,
                 format="%.2f",
+                help="Masukkan nilai dalam satuan TON per hari",
             )
             inp_max = st.number_input(
-                "Maksimum Sampah (ton)",
+                "Maksimum Sampah (ton/hari)",
                 min_value=0.0,
-                value=300000.0,
-                step=1000.0,
+                max_value=5000.0,
+                value=800.0,
+                step=10.0,
                 format="%.2f",
             )
         with pc2:
             inp_std = st.number_input(
                 "Standar Deviasi",
                 min_value=0.0,
-                value=150000.0,
-                step=1000.0,
+                max_value=1000.0,
+                value=150.0,
+                step=5.0,
                 format="%.2f",
             )
             inp_growth = st.number_input(
                 "Growth Rate (%)",
                 min_value=-100.0,
-                max_value=100.0,
-                value=-99.0,
-                step=0.1,
+                max_value=500.0,
+                value=-50.0,
+                step=1.0,
                 format="%.2f",
             )
 
@@ -804,13 +1000,22 @@ with tab_predict:
         input_data = np.array([[inp_mean, inp_max, inp_std, inp_growth]])
 
         try:
-            scaled = scaler.transform(input_data)
-            prediction = model.predict(scaled)[0]
+            scaled      = scaler.transform(input_data)
+            prediction  = model.predict(scaled)[0]
 
-            cluster_to_status = {0: "Terkendali", 1: "Kritis", 2: "Waspada"}
-            pred_status = cluster_to_status.get(prediction, f"Cluster {prediction}")
-            badge_cls = f"status-{pred_status.lower()}" if pred_status in cluster_to_status.values() else ""
-
+            # Mapping cluster → status (sesuai hasil training)
+            cluster_mean = {
+                i: df[df["cluster"] == i]["mean_sampah"].mean()
+                for i in df["cluster"].unique()
+            }
+            sorted_clusters = sorted(cluster_mean, key=cluster_mean.get)
+            dynamic_map = {
+                sorted_clusters[0]: "Terkendali",
+                sorted_clusters[1]: "Waspada",
+                sorted_clusters[2]: "Kritis",
+            }
+            pred_status = dynamic_map.get(prediction, f"Cluster {prediction}")
+            badge_cls   = f"status-{pred_status.lower()}"
             status_emoji = {"Terkendali": "🟢", "Waspada": "🟡", "Kritis": "🔴"}.get(pred_status, "⚪")
 
             st.markdown(
@@ -831,11 +1036,11 @@ with tab_predict:
                                 color:#94a3b8; font-size:0.85rem;'>
                         <div>
                             <div style='font-weight:600; color:#cbd5e1;'>{inp_mean:,.0f}</div>
-                            <div>Mean</div>
+                            <div>Mean (ton)</div>
                         </div>
                         <div>
                             <div style='font-weight:600; color:#cbd5e1;'>{inp_max:,.0f}</div>
-                            <div>Max</div>
+                            <div>Max (ton)</div>
                         </div>
                         <div>
                             <div style='font-weight:600; color:#cbd5e1;'>{inp_std:,.0f}</div>
@@ -853,7 +1058,6 @@ with tab_predict:
         except Exception as e:
             st.error(f"Error saat prediksi: {e}")
 
-    # ── Info tentang model ──
     st.markdown(
         "<div class='section-header'>📐 Informasi Model</div>",
         unsafe_allow_html=True,
@@ -894,7 +1098,6 @@ with tab_predict:
             unsafe_allow_html=True,
         )
 
-    # ── Cluster Centers Table ──
     st.markdown(
         "<div class='section-header'>📍 Centroid Cluster (Scaled)</div>",
         unsafe_allow_html=True,
@@ -906,5 +1109,5 @@ with tab_predict:
     centers_df.index.name = "Cluster"
     st.dataframe(
         centers_df.style.format("{:.4f}").background_gradient(cmap="cool", axis=0),
-        width="stretch",
+        use_container_width=True,
     )
